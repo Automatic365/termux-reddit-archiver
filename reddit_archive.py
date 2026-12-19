@@ -20,14 +20,15 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Iterator
 
-VERSION = "1.11.0"
+VERSION = "1.12.0"
 USER_AGENT = f"termux-reddit-archive/{VERSION} (personal archival use)"
 ARCTIC_SEARCH = "https://arctic-shift.photon-reddit.com/api/posts/search"
 PULLPUSH_SEARCH = "https://api.pullpush.io/reddit/search/submission/"
 UPDATE_URL = "https://raw.githubusercontent.com/Automatic365/termux-reddit-archiver/main/reddit_archive.py"
 
-# Metadata sources in order of preference; later ones are only used when earlier ones fail.
+# All sources are queried independently. Live Reddit has highest merge priority.
 SOURCES = {
+    "live_reddit": {"name": "Live Reddit", "page_delay": 1},
     "arctic_shift": {
         "name": "Arctic Shift",
         "url": ARCTIC_SEARCH,
@@ -60,7 +61,7 @@ MIME_EXTENSIONS = {
     "video/mp4": ".mp4",
 }
 
-# HTTP codes that mean the media is gone for good, not temporarily unavailable.
+# HTTP codes indicating the attempted URLs are currently unavailable.
 GONE_HTTP_CODES = {404, 410}
 
 # Give up on an item after this many failed runs (connection problems don't count).
@@ -72,7 +73,8 @@ METADATA_RETRIES = 3
 
 ARCHIVED_STATUSES = {"downloaded", "existing"}
 DUPLICATE_STATUSES = {"deleted_exact_duplicate", "deleted_visual_duplicate"}
-DEAD_STATUSES = {"failed_404", "permanently_unavailable"}
+DEAD_STATUSES = {"permanently_unavailable"}
+FAILED_STATUSES = {"failed", "failed_404", "permanently_unavailable"}
 
 # Visual duplicate thresholds: dHash bit difference and aspect ratio tolerance.
 VISUAL_HASH_DISTANCE = 4
@@ -138,17 +140,24 @@ def request_json(url: str):
 
 
 def normalize_post_response(payload) -> list[dict]:
+    records = None
     if isinstance(payload, list):
-        return [item for item in payload if isinstance(item, dict)]
-    if isinstance(payload, dict):
+        records = payload
+    elif isinstance(payload, dict):
         for key in ("data", "posts", "results"):
-            value = payload.get(key)
-            if isinstance(value, list):
-                return [item.get("data", item) for item in value if isinstance(item, dict)]
-        children = (payload.get("data") or {}).get("children", []) if isinstance(payload.get("data"), dict) else []
-        if children:
-            return [item.get("data", item) for item in children if isinstance(item, dict)]
-    raise ValueError("Unsupported post response")
+            if isinstance(payload.get(key), list):
+                records = payload[key]
+                break
+        if records is None and isinstance(payload.get("data"), dict):
+            records = payload["data"].get("children")
+    if not isinstance(records, list):
+        raise ValueError("Unsupported post response")
+    result = []
+    for item in records:
+        if not isinstance(item, dict) or not isinstance(item.get("data", item), dict):
+            raise ValueError("Malformed post record")
+        result.append(item.get("data", item))
+    return result
 
 
 def load_saved_posts(destination: Path) -> list[dict]:
@@ -202,7 +211,7 @@ def inspect_manifest_history(manifest_dir: Path) -> dict:
     else:
         downloaded = sum(1 for item in state.values() if item.get("status") in ARCHIVED_STATUSES)
         duplicates = sum(1 for item in state.values() if item.get("status") in DUPLICATE_STATUSES)
-        dead = sum(1 for item in state.values() if item.get("status") in DEAD_STATUSES)
+        dead = sum(1 for item in state.values() if item.get("status") in DEAD_STATUSES or item.get("status") == "failed_404")
         failed = sum(1 for item in state.values() if item.get("status") == "failed")
         print(f"Manifest Directory: {manifest_dir}")
         print(f"Cached Posts:       {len(saved_posts)}")
@@ -221,13 +230,62 @@ def inspect_manifest_history(manifest_dir: Path) -> dict:
     return state
 
 
-def merge_post(existing: dict | None, incoming: dict) -> dict:
-    """Keep what we already have, filling in any fields the earlier copy was missing."""
-    if not existing:
-        return incoming
-    merged = dict(incoming)
-    merged.update({key: value for key, value in existing.items() if value not in (None, "", [], {})})
+def merge_post(existing: dict | None, incoming: dict, source: str = "") -> dict:
+    """Prefer fresh nonempty fields, but never overwrite known live data with an archive.
+    Merge dictionaries recursively so missing gallery/video details can be filled in.
+    """
+    existing = existing or {}
+    prefer_existing = existing.get("_archive_live") and source != "live_reddit"
+
+    def merge(base, preferred):
+        result = dict(base)
+        for key, value in preferred.items():
+            if isinstance(value, dict) and isinstance(result.get(key), dict):
+                result[key] = merge(result[key], value)
+            elif value not in (None, "", [], {}):
+                result[key] = value
+        return result
+
+    merged = merge(incoming, existing) if prefer_existing else merge(existing, incoming)
+    if source == "live_reddit":
+        merged["_archive_live"] = True
     return merged
+
+
+def validate_batch(batch: list[dict], username: str) -> None:
+    for post in batch:
+        if not isinstance(post, dict) or not post.get("id") or created(post) is None:
+            raise ValueError("Malformed post: missing ID or timestamp")
+        author = post.get("author")
+        if author and str(author).casefold() != username.casefold():
+            raise ValueError("Source returned a post by a different author")
+
+
+def crawl_live(username: str, on_page) -> str:
+    """Walk Reddit's public submission listing using native cursor pagination."""
+    after = None
+    seen = set()
+    for _ in range(100):  # public listings are bounded, never promise full history
+        query = {"limit": "100", "raw_json": "1", "sort": "new"}
+        if after:
+            query["after"] = after
+        url = "https://www.reddit.com/user/" + urllib.parse.quote(username, safe="") + "/submitted.json?"
+        payload = request_json(url + urllib.parse.urlencode(query))
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(data, dict) or not isinstance(data.get("children"), list):
+            raise ValueError("Unexpected Reddit listing response")
+        batch = normalize_post_response(payload)
+        validate_batch(batch, username)
+        if batch and on_page(batch, None, max(map(created, batch))):
+            return "requested limit reached"
+        after = data.get("after")
+        if not after:
+            return "public listing exhausted (Reddit listing limits apply)"
+        if not batch or after in seen:
+            raise ValueError("Reddit pagination stopped advancing")
+        seen.add(after)
+        time.sleep(SOURCES["live_reddit"]["page_delay"])
+    raise ValueError("Reddit pagination safety limit reached")
 
 
 def crawl_source(source: dict, username: str, before: int | None, stop_at: int | None, on_page) -> None:
@@ -238,6 +296,7 @@ def crawl_source(source: dict, username: str, before: int | None, stop_at: int |
     mistaken for the end of a user's history.
     """
     seen: set[str] = set()
+    repeated = 0
     while True:
         query = {"author": username, **source["params"]}
         if before is not None:
@@ -245,6 +304,7 @@ def crawl_source(source: dict, username: str, before: int | None, stop_at: int |
         batch = normalize_post_response(request_json(source["url"] + "?" + urllib.parse.urlencode(query)))
         if not batch:
             return
+        validate_batch(batch, username)
         timestamps = [ts for ts in map(created, batch) if ts is not None]
         if not timestamps:
             raise ValueError(f"{source['name']} returned posts without timestamps")
@@ -252,6 +312,9 @@ def crawl_source(source: dict, username: str, before: int | None, stop_at: int |
         ids = {str(post.get("id") or "") for post in batch} - {""}
         fresh = ids - seen
         seen |= ids
+        repeated = 0 if fresh else repeated + 1
+        if repeated > 1:
+            raise ValueError(f"{source['name']} pagination stopped advancing")
         oldest = min(timestamps)
         # Overlap by one second so posts sharing the boundary timestamp are not
         # skipped, but always move strictly backwards so paging terminates.
@@ -274,84 +337,113 @@ def newest_media_posts(posts: list[dict], count: int) -> list[dict]:
     return [post for post in sort_posts(posts) if has_media(post)][:count]
 
 
-def fetch_all_posts(username: str, destination: Path, max_posts: int | None = None) -> tuple[list[dict], str | None]:
-    """Fetch post metadata, falling back through SOURCES. With `max_posts`, only
-    page back far enough to find that many posts with media, and leave the
-    checkpoint alone so a later full run still collects the whole history."""
+def fetch_all_posts(username: str, destination: Path, max_posts: int | None = None,
+                    refresh: bool = False, diagnose: bool = False,
+                    failed_post_ids: set[str] | None = None) -> tuple[list[dict], str | None]:
+    """Reconcile all sources. Keep cached posts and independent archive checkpoints.
+
+    A limited run and diagnostics never advance persistent crawl checkpoints.
+    """
     saved_posts = load_saved_posts(destination)
-    posts_by_id: dict[str, dict] = {
-        str(post["id"]): post for post in saved_posts if post.get("id")
-    }
+    posts_by_id = {str(post["id"]): post for post in saved_posts if post.get("id")}
     checkpoint_path = destination.with_name("metadata_checkpoint.json")
-    checkpoint = load_checkpoint(checkpoint_path, saved_posts)
+    checkpoint = {} if refresh else load_checkpoint(checkpoint_path, saved_posts)
+    source_ids = {}
+    errors = []
 
-    def save_batch(batch: list[dict]) -> None:
+    def persist_checkpoint():
+        if not diagnose and not max_posts:
+            write_json(checkpoint_path, checkpoint)
+
+    # Refresh invalidates stale cursors, not the post cache or media manifest.
+    if refresh:
+        persist_checkpoint()
+
+    def save_batch(key, batch):
         for post in batch:
-            post_id = str(post.get("id") or "")
-            if post_id:
-                posts_by_id[post_id] = merge_post(posts_by_id.get(post_id), post)
-        write_json(destination, sort_posts(posts_by_id.values()))
+            post_id = str(post["id"])
+            source_ids[key].add(post_id)
+            posts_by_id[post_id] = merge_post(posts_by_id.get(post_id), post, key)
+        if not diagnose:
+            write_json(destination, sort_posts(posts_by_id.values()))
 
-    def sync(key: str) -> None:
+    def sync_archive(key):
         source = SOURCES[key]
         progress = checkpoint.setdefault(key, {})
-
         if progress.get("newest") is not None:
-            # Pick up anything posted since this source's last successful run
             newest = progress["newest"]
 
             def on_new_page(batch, cursor, page_newest):
                 nonlocal newest
-                save_batch(batch)
+                save_batch(key, batch)
                 newest = max(newest, page_newest)
 
             crawl_source(source, username, None, progress["newest"] - INCREMENTAL_OVERLAP, on_new_page)
             progress["newest"] = newest
-            write_json(checkpoint_path, checkpoint)
+            persist_checkpoint()
 
         if not progress.get("complete"):
             if progress.get("before") is not None:
-                print(f"Resuming incomplete {source['name']} metadata fetch from {progress['before']}")
+                print(f"Resuming incomplete {source['name']} fetch from {progress['before']}")
 
             def on_history_page(batch, cursor, page_newest):
-                save_batch(batch)
+                save_batch(key, batch)
                 progress["before"] = cursor
                 progress["newest"] = max(progress.get("newest") or page_newest, page_newest)
-                write_json(checkpoint_path, checkpoint)
+                persist_checkpoint()
 
             crawl_source(source, username, progress.get("before"), None, on_history_page)
             progress["complete"] = True
-            write_json(checkpoint_path, checkpoint)
+            persist_checkpoint()
 
-    def sync_newest(key: str) -> None:
-        with_media: set[str] = set()
+    for key, source in SOURCES.items():
+        source_ids[key] = set()
+        with_media = set()
+        before_count = len(posts_by_id)
 
         def on_page(batch, cursor, page_newest):
-            save_batch(batch)
-            with_media.update(str(post.get("id")) for post in batch if post.get("id") and has_media(post))
-            return len(with_media) >= max_posts
+            save_batch(key, batch)
+            with_media.update(str(post["id"]) for post in batch if has_media(posts_by_id[str(post["id"])]))
+            return bool(max_posts and len(with_media) >= max_posts)
 
-        crawl_source(SOURCES[key], username, None, None, on_page)
-
-    errors = []
-    for key, source in SOURCES.items():
         try:
-            if max_posts:
-                sync_newest(key)
+            if key == "live_reddit":
+                status = crawl_live(username, on_page)
+                # Old failures may fall outside the bounded profile listing.
+                missing = [] if max_posts else sorted(set(failed_post_ids or ()) - source_ids[key])
+                missing = [post_id for post_id in missing if re.fullmatch(r"[a-z0-9]+", post_id)]
+                for offset in range(0, len(missing), 50):
+                    query = urllib.parse.urlencode({
+                        "id": ",".join("t3_" + post_id for post_id in missing[offset:offset + 50]),
+                        "raw_json": "1",
+                    })
+                    batch = normalize_post_response(request_json("https://www.reddit.com/api/info.json?" + query))
+                    validate_batch(batch, username)
+                    save_batch(key, batch)
+                    if offset + 50 < len(missing):
+                        time.sleep(source["page_delay"])
+            elif max_posts:
+                crawl_source(source, username, None, None, on_page)
+                status = "limited scan"
             else:
-                sync(key)
+                sync_archive(key)
+                status = "archive scan completed"
+            print(f"{source['name']}: {len(source_ids[key])} posts seen, "
+                  f"{len(posts_by_id) - before_count} new to cache ({status})")
         except Exception as error:
             errors.append(f"{source['name']}: {error}")
-            fallback = "; trying the next source" if len(errors) < len(SOURCES) else ""
-            print(f"{source['name']} unavailable ({error}){fallback}", file=sys.stderr)
-            continue
-        if errors:
-            print(f"Post metadata fetched from {source['name']} instead.")
-        else:
-            print(f"Post metadata is up to date ({source['name']}).")
-        return sort_posts(posts_by_id.values()), None
+            print(f"{source['name']}: incomplete/unavailable ({error}); "
+                  f"{len(source_ids[key])} posts seen before failure", file=sys.stderr)
 
-    return sort_posts(posts_by_id.values()), "; ".join(errors)
+    union = set().union(*source_ids.values())
+    for key, ids in source_ids.items():
+        others = set().union(*(other for name, other in source_ids.items() if name != key))
+        print(f"{SOURCES[key]['name']}: {len(ids - others)} unique among this run's responses")
+    print(f"Reconciled {len(union)} distinct posts this run; {len(posts_by_id)} total including cache.")
+    if not union:
+        print("No posts returned this run; this does not establish that the account has no posts.")
+    print("Source coverage is best effort; no source guarantees complete public history.")
+    return sort_posts(posts_by_id.values()), "; ".join(errors) or None
 
 
 def safe_name(value: str, limit: int = 70) -> str:
@@ -384,7 +476,8 @@ def extract_media(posts: list[dict]) -> tuple[list[dict], list[dict]]:
         outer_id = str(outer.get("id") or "unknown")
         outer_title = str(outer.get("title") or "untitled")
         outer_created = float(outer.get("created_utc") or 0)
-        candidates = [outer] + list(outer.get("crosspost_parent_list") or [])
+        item_count = len(items)
+        candidates = [outer] + [p for p in (outer.get("crosspost_parent_list") or []) if isinstance(p, dict)]
 
         for post in candidates:
             metadata = post.get("media_metadata") or {}
@@ -394,14 +487,21 @@ def extract_media(posts: list[dict]) -> tuple[list[dict], list[dict]]:
 
             for position, media_id in enumerate(order, 1):
                 info = metadata.get(media_id)
-                if not info:
+                if not isinstance(info, dict) or not info:
                     continue
-                source = html.unescape(str((info.get("s") or {}).get("u") or ""))
+                source = html.unescape(str((info.get("s") or {}).get("u") or (info.get("s") or {}).get("gif") or (info.get("s") or {}).get("mp4") or ""))
                 extension = extension_for(info, source)
+                if extension == ".bin":
+                    continue
                 original = f"https://i.redd.it/{media_id}{extension}"
                 if original in seen_urls:
                     continue
                 seen_urls.add(original)
+                fallback_urls = [source] if source and source != original else []
+                if extension in {".jpg", ".jpeg"}:
+                    alt = f"https://i.redd.it/{media_id}" + (".jpeg" if extension == ".jpg" else ".jpg")
+                    if alt not in fallback_urls:
+                        fallback_urls.append(alt)
                 items.append({
                     "post_id": outer_id,
                     "title": outer_title,
@@ -409,31 +509,51 @@ def extract_media(posts: list[dict]) -> tuple[list[dict], list[dict]]:
                     "position": position,
                     "media_id": str(media_id),
                     "url": original,
-                    "fallback_urls": [source] if source and source != original else [],
+                    "fallback_urls": fallback_urls,
                     "extension": extension,
-                    "type": "image",
+                    "type": "video" if extension in VIDEO_EXTENSIONS else "image",
                 })
 
             direct = html.unescape(str(post.get("url_overridden_by_dest") or post.get("url") or ""))
+            if (post.get("post_hint") == "image" and not metadata
+                    and Path(urllib.parse.urlparse(direct).path).suffix.lower() not in IMAGE_EXTENSIONS):
+                direct = preview_source(post) or direct
             parsed = urllib.parse.urlparse(direct)
             host = parsed.netloc.lower().removeprefix("www.")
             direct_extension = Path(parsed.path).suffix.lower()
 
-            if host in {"i.redd.it", "preview.redd.it"} and direct_extension in IMAGE_EXTENSIONS:
+            if host and parsed.scheme in {"http", "https"} and direct_extension in IMAGE_EXTENSIONS:
                 if direct not in seen_urls:
                     seen_urls.add(direct)
-                    fallback = preview_source(post)
+                    fallback = preview_source(post) if host in {"i.redd.it", "preview.redd.it"} else None
+                    fallback_urls = [fallback] if fallback and fallback != direct else []
+                    if host == "i.redd.it" and direct_extension in {".jpeg", ".jpg"}:
+                        alt = parsed._replace(path=str(Path(parsed.path).with_suffix(
+                            ".jpg" if direct_extension == ".jpeg" else ".jpeg"))).geturl()
+                        if alt not in fallback_urls:
+                            fallback_urls.append(alt)
                     items.append({
                         "post_id": outer_id,
                         "title": outer_title,
                         "created_utc": outer_created,
                         "position": 1,
-                        "media_id": Path(parsed.path).stem,
+                        "media_id": (Path(parsed.path).stem if host in {"i.redd.it", "preview.redd.it"}
+                                     else hashlib.sha256(direct.encode()).hexdigest()[:24]),
                         "url": direct,
-                        "fallback_urls": [fallback] if fallback and fallback != direct else [],
+                        "fallback_urls": fallback_urls,
                         "extension": direct_extension,
                         "type": "image",
                     })
+
+            if (host and parsed.scheme in {"http", "https"} and
+                    direct_extension in VIDEO_EXTENSIONS and direct not in seen_urls
+                    and host != "v.redd.it" and not (host == "redgifs.com" or host.endswith(".redgifs.com"))):
+                seen_urls.add(direct)
+                items.append({
+                    "post_id": outer_id, "title": outer_title, "created_utc": outer_created,
+                    "position": 1, "media_id": hashlib.sha256(direct.encode()).hexdigest()[:24],
+                    "url": direct, "fallback_urls": [], "extension": direct_extension, "type": "video",
+                })
 
             reddit_video = ((post.get("secure_media") or {}).get("reddit_video")
                             or (post.get("media") or {}).get("reddit_video") or {})
@@ -456,7 +576,7 @@ def extract_media(posts: list[dict]) -> tuple[list[dict], list[dict]]:
                     "has_audio": reddit_video.get("has_audio"),
                 })
 
-            if host == "redgifs.com" and direct not in seen_urls:
+            if (host == "redgifs.com" or host.endswith(".redgifs.com")) and direct not in seen_urls:
                 seen_urls.add(direct)
                 items.append({
                     "post_id": outer_id,
@@ -475,6 +595,12 @@ def extract_media(posts: list[dict]) -> tuple[list[dict], list[dict]]:
                 warning = {"post_id": str(post.get("id") or outer_id), "reason": "gallery metadata missing"}
                 if warning not in warnings:
                     warnings.append(warning)
+
+        if len(items) == item_count and (outer.get("is_video") or outer.get("is_gallery")
+                                        or outer.get("post_hint") in {"image", "hosted:video", "rich:video"}):
+            warning = {"post_id": outer_id, "reason": "no new supported media URLs (missing, unsupported, or repeated)"}
+            if warning not in warnings:
+                warnings.append(warning)
 
     return items, warnings
 
@@ -559,7 +685,7 @@ def video_files(media_folder: Path, stem: str) -> list[Path]:
 
 
 def download_items(items: list[dict], media_folder: Path, state: dict, state_path: Path,
-                   count_failures: bool = True) -> tuple[int, int]:
+                   count_failures: bool = True, retry_failed: bool = False) -> tuple[int, int]:
     """Download each item once. `count_failures` is False when this run couldn't
     confirm it was online, so failures don't count towards giving up on an item."""
     yt_dlp = shutil.which("yt-dlp")
@@ -581,14 +707,20 @@ def download_items(items: list[dict], media_folder: Path, state: dict, state_pat
             print(f"[{number}/{len(items)}] Manifest: known duplicate ({media_id or item['url']}) -> skipped")
             continue
 
-        if status in DEAD_STATUSES:
-            print(f"[{number}/{len(items)}] Manifest: dead link/unavailable ({media_id or item['url']}) -> skipped")
+        changed_urls = any(previous.get(field) != item.get(field) for field in
+                           ("url", "fallback_urls", "hls_url", "page_url"))
+        if status in DEAD_STATUSES and not retry_failed and not changed_urls:
+            print(f"[{number}/{len(items)}] Manifest: retry limit reached ({media_id or item['url']}); use --retry-failed")
             continue
+        attempts = 0 if retry_failed or changed_urls else int(previous.get("attempts") or 0)
 
         destination = media_folder / choose_filename(item)
         record = {**item, "file": destination.name, "status": "pending"}
+        # Migrate legacy URL-keyed state when updating it; prevent stale duplicate records.
+        if key != item["url"] and key not in state and item["url"] in state:
+            state.pop(item["url"])
         # Whether a failure here says something about the item rather than our connection
-        conclusive = count_failures
+        conclusive = False
 
         try:
             on_disk = video_files(media_folder, destination.stem) if item["type"] == "video" else []
@@ -653,8 +785,7 @@ def download_items(items: list[dict], media_folder: Path, state: dict, state_pat
                         record["status"] = "failed_404"
                     else:
                         record["status"] = "failed"
-                    if all(code is None for code in http_codes):
-                        conclusive = False
+                    conclusive = bool(http_codes) and all(code in GONE_HTTP_CODES for code in http_codes)
                     raise RuntimeError(" | ".join(errors))
                 print(f"[{number}/{len(items)}] downloaded: {record['file']}")
 
@@ -664,9 +795,9 @@ def download_items(items: list[dict], media_folder: Path, state: dict, state_pat
         except Exception as error:
             if record["status"] == "pending":
                 record["status"] = "failed"
-            if record["status"] == "failed":
-                record["attempts"] = int(previous.get("attempts") or 0) + (1 if conclusive else 0)
-                if record["attempts"] >= MAX_DOWNLOAD_ATTEMPTS:
+            if record["status"] in FAILED_STATUSES:
+                record["attempts"] = attempts + int(conclusive and count_failures)
+                if conclusive and record["attempts"] >= MAX_DOWNLOAD_ATTEMPTS:
                     record["status"] = "permanently_unavailable"
             record["error"] = str(error)
             failures += 1
@@ -894,7 +1025,7 @@ def install_self() -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("username", nargs="?", help="Reddit username without u/")
     parser.add_argument("--install", action="store_true", help="Install as the reddit-archive command")
     parser.add_argument("--update", action="store_true", help="Install the latest version from GitHub")
@@ -918,7 +1049,20 @@ def main() -> int:
         metavar="N",
         help="Only archive the N newest posts that have media (default: all)",
     )
-    args = parser.parse_args()
+    parser.add_argument("--refresh", action="store_true", help="Re-scan archive history without deleting cache or media")
+    parser.add_argument("--retry-failed", action="store_true", help="Reset retry limits for failed media")
+    parser.add_argument("--diagnose", action="store_true", help="Check sources and media coverage without modifying files")
+    argv = sys.argv[1:]
+    # A single-hyphen username is not a supported option. For a username
+    # starting with two hyphens use u/NAME or the explicit -- separator.
+    for index, token in enumerate(argv):
+        if token == "--":
+            break
+        if re.fullmatch(r"-[A-Za-z0-9_][A-Za-z0-9_-]{1,18}", token):
+            if index == 0 or argv[index - 1] not in {"--manifest-dir", "--media-root", "--max-posts"}:
+                argv[index] = "u/" + token
+                break
+    args = parser.parse_args(argv)
 
     if args.install:
         return install_self()
@@ -928,7 +1072,7 @@ def main() -> int:
         parser.error("username is required")
     if args.max_posts is not None and args.max_posts < 1:
         parser.error("--max-posts must be 1 or more")
-    if not args.no_dedup and (not shutil.which("ffmpeg") or not shutil.which("ffprobe")):
+    if not args.diagnose and not args.no_dedup and (not shutil.which("ffmpeg") or not shutil.which("ffprobe")):
         parser.error("ffmpeg and ffprobe are required for deduplication (or pass --no-dedup)")
 
     username = re.sub(r"^u/", "", args.username.strip(), flags=re.IGNORECASE)
@@ -936,9 +1080,10 @@ def main() -> int:
         parser.error("invalid Reddit username")
 
     user_manifest_dir = args.manifest_dir.expanduser() / username
-    user_manifest_dir.mkdir(parents=True, exist_ok=True)
     media_folder = args.media_root.expanduser() / username
-    media_folder.mkdir(parents=True, exist_ok=True)
+    if not args.diagnose:
+        user_manifest_dir.mkdir(parents=True, exist_ok=True)
+        media_folder.mkdir(parents=True, exist_ok=True)
 
     posts_path = user_manifest_dir / "posts.json"
     state_path = user_manifest_dir / "state.json"
@@ -951,10 +1096,14 @@ def main() -> int:
     if args.max_posts:
         print(f"Fetching the {args.max_posts} newest posts with media...")
     else:
-        print("Fetching complete public post metadata...")
-    posts, metadata_error = fetch_all_posts(username, posts_path, args.max_posts)
+        print("Checking all public metadata sources...")
+    posts, metadata_error = fetch_all_posts(
+        username, posts_path, args.max_posts, args.refresh, args.diagnose,
+        {str(record["post_id"]) for record in state.values()
+         if record.get("post_id") and record.get("status") in FAILED_STATUSES},
+    )
     if metadata_error:
-        print(f"Metadata fetch stopped early ({metadata_error}); it will resume next run.", file=sys.stderr)
+        print(f"Metadata coverage incomplete ({metadata_error}); continuing with available posts.", file=sys.stderr)
 
     if args.max_posts:
         posts = newest_media_posts(posts, args.max_posts)
@@ -963,18 +1112,23 @@ def main() -> int:
         print(f"Limited to the {len(posts)} newest posts with media ({len(items)} media candidates)")
     else:
         print(f"Found {len(posts)} total posts and {len(items)} media candidates")
+    for warning in warnings:
+        print(f"Post {warning['post_id']}: {warning['reason']}", file=sys.stderr)
+    if args.diagnose:
+        print("Diagnostic only: no manifests or media changed.")
+        return 4 if metadata_error else 0
     if not shutil.which("yt-dlp") and any(item["type"] == "video" for item in items):
         print("yt-dlp not found: videos will be skipped and retried next run (pip install yt-dlp)", file=sys.stderr)
 
-    new_downloads, failures = download_items(items, media_folder, state, state_path, count_failures=not metadata_error)
+    new_downloads, failures = download_items(items, media_folder, state, state_path, retry_failed=args.retry_failed)
     write_json(state_path, state)
 
     if new_downloads > 0:
         print(f"\n{new_downloads} new file(s) downloaded.")
     elif not failures:
-        print("\nAll media items already accounted for in manifest. Nothing downloaded.")
+        print("\nNo new media downloaded; inspect source coverage and manifest skips above.")
     if failures:
-        print(f"\n{failures} item(s) failed this run; see the errors above. Each is retried on later runs, up to {MAX_DOWNLOAD_ATTEMPTS} tries.")
+        print(f"\n{failures} item(s) failed this run; see the errors above. Unavailable URLs are retried up to {MAX_DOWNLOAD_ATTEMPTS} confirmed failures; use --retry-failed to reset. Transient failures remain retryable.")
 
     duplicates_removed = 0
     if not args.no_dedup:
