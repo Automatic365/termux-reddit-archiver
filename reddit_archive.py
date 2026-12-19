@@ -20,7 +20,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Iterator
 
-VERSION = "1.12.0"
+VERSION = "1.12.1"
 USER_AGENT = f"termux-reddit-archive/{VERSION} (personal archival use)"
 ARCTIC_SEARCH = "https://arctic-shift.photon-reddit.com/api/posts/search"
 PULLPUSH_SEARCH = "https://api.pullpush.io/reddit/search/submission/"
@@ -65,7 +65,7 @@ MIME_EXTENSIONS = {
 GONE_HTTP_CODES = {404, 410}
 
 # Give up on an item after this many failed runs (connection problems don't count).
-MAX_DOWNLOAD_ATTEMPTS = 5
+MAX_DOWNLOAD_ATTEMPTS = 2
 
 # Post metadata requests fail fast so a hanging source quickly hands over to the next one.
 METADATA_TIMEOUT = 30
@@ -288,13 +288,58 @@ def crawl_live(username: str, on_page) -> str:
     raise ValueError("Reddit pagination safety limit reached")
 
 
-def crawl_source(source: dict, username: str, before: int | None, stop_at: int | None, on_page) -> None:
+def crawl_pullpush(source: dict, username: str, before: int | None, stop_at: int | None,
+                   on_page, boundary_ids=None) -> None:
+    """PullPush date boundaries are inclusive. Exclude only IDs on the boundary.
+
+    Keep the cursor and exclusions together so a resumed crawl cannot skip posts
+    sharing the final timestamp. Reject responses that ignore the requested bounds.
+    """
+    excluded = set(boundary_ids or ())
+    seen = set(excluded)
+    while True:
+        query = {"author": username, **source["params"]}
+        if before is not None:
+            query["before"] = str(before)
+        if excluded:
+            query["exclude_ids"] = ",".join(sorted(excluded))
+        batch = normalize_post_response(request_json(source["url"] + "?" + urllib.parse.urlencode(query)))
+        if not batch:
+            return
+        validate_batch(batch, username)
+        if before is not None and any(created(post) > before for post in batch):
+            raise ValueError("PullPush ignored the requested date boundary; history may be incomplete")
+        fresh = {}
+        for post in batch:
+            post_id = str(post["id"])
+            if post_id not in seen:
+                fresh[post_id] = post
+        if not fresh:
+            # A nonempty repeated response is not proof of exhausted history.
+            raise ValueError("PullPush ignored boundary exclusions; history may be incomplete")
+        batch = list(fresh.values())
+        seen.update(fresh)
+        oldest = min(map(created, batch))
+        at_boundary = {str(post["id"]) for post in batch if created(post) == oldest}
+        excluded = (excluded | at_boundary) if oldest == before else at_boundary
+        before = oldest
+        if on_page(batch, before, max(map(created, batch)), sorted(excluded)):
+            return
+        if stop_at is not None and oldest < stop_at:
+            return
+        time.sleep(source["page_delay"])
+
+
+def crawl_source(source: dict, username: str, before: int | None, stop_at: int | None, on_page,
+                 boundary_ids=None) -> None:
     """Page backwards from `before` until history ends, posts reach `stop_at`,
     or `on_page` returns True.
 
     Raises on request errors and malformed pages, so an outage is never
     mistaken for the end of a user's history.
     """
+    if source["name"] == "PullPush":
+        return crawl_pullpush(source, username, before, stop_at, on_page, boundary_ids)
     seen: set[str] = set()
     repeated = 0
     while True:
@@ -370,10 +415,16 @@ def fetch_all_posts(username: str, destination: Path, max_posts: int | None = No
     def sync_archive(key):
         source = SOURCES[key]
         progress = checkpoint.setdefault(key, {})
+        if key == "pullpush" and not progress.get("pagination_v2"):
+            # Older cursors did not retain boundary exclusions. Rebuild once
+            # without touching cached posts or download/deduplication history.
+            progress.clear()
+            progress["pagination_v2"] = True
+            persist_checkpoint()
         if progress.get("newest") is not None:
             newest = progress["newest"]
 
-            def on_new_page(batch, cursor, page_newest):
+            def on_new_page(batch, cursor, page_newest, boundary_ids=None):
                 nonlocal newest
                 save_batch(key, batch)
                 newest = max(newest, page_newest)
@@ -386,13 +437,15 @@ def fetch_all_posts(username: str, destination: Path, max_posts: int | None = No
             if progress.get("before") is not None:
                 print(f"Resuming incomplete {source['name']} fetch from {progress['before']}")
 
-            def on_history_page(batch, cursor, page_newest):
+            def on_history_page(batch, cursor, page_newest, boundary_ids=None):
                 save_batch(key, batch)
                 progress["before"] = cursor
+                if boundary_ids is not None:
+                    progress["boundary_ids"] = boundary_ids
                 progress["newest"] = max(progress.get("newest") or page_newest, page_newest)
                 persist_checkpoint()
 
-            crawl_source(source, username, progress.get("before"), None, on_history_page)
+            crawl_source(source, username, progress.get("before"), None, on_history_page, progress.get("boundary_ids"))
             progress["complete"] = True
             persist_checkpoint()
 
@@ -401,7 +454,7 @@ def fetch_all_posts(username: str, destination: Path, max_posts: int | None = No
         with_media = set()
         before_count = len(posts_by_id)
 
-        def on_page(batch, cursor, page_newest):
+        def on_page(batch, cursor, page_newest, boundary_ids=None):
             save_batch(key, batch)
             with_media.update(str(post["id"]) for post in batch if has_media(posts_by_id[str(post["id"])]))
             return bool(max_posts and len(with_media) >= max_posts)
@@ -709,7 +762,12 @@ def download_items(items: list[dict], media_folder: Path, state: dict, state_pat
 
         changed_urls = any(previous.get(field) != item.get(field) for field in
                            ("url", "fallback_urls", "hls_url", "page_url"))
-        if status in DEAD_STATUSES and not retry_failed and not changed_urls:
+        exhausted = (status in DEAD_STATUSES or
+                     (status == "failed_404" and int(previous.get("attempts") or 0) >= MAX_DOWNLOAD_ATTEMPTS))
+        if exhausted and not retry_failed and not changed_urls:
+            if status == "failed_404":
+                previous["status"] = "permanently_unavailable"
+                write_json(state_path, state)
             print(f"[{number}/{len(items)}] Manifest: retry limit reached ({media_id or item['url']}); use --retry-failed")
             continue
         attempts = 0 if retry_failed or changed_urls else int(previous.get("attempts") or 0)

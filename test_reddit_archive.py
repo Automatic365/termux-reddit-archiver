@@ -141,15 +141,60 @@ class ArchiveTests(unittest.TestCase):
         state = {key: {**item, "status": "failed_404"}}
         def gone(url, destination): raise HTTPError(url, 404, "not found", {}, None)
         with patch.object(app, "download_url", side_effect=gone) as mock:
-            for _ in range(5):
+            for _ in range(2):
                 app.download_items([item], self.root, state, self.state_path)
-            self.assertEqual(state[key]["attempts"], 5)
+            self.assertEqual(state[key]["attempts"], 2)
             self.assertEqual(state[key]["status"], "permanently_unavailable")
             app.download_items([item], self.root, state, self.state_path)
-            self.assertEqual(mock.call_count, 10)
+            self.assertEqual(mock.call_count, 4)
             app.download_items([item], self.root, state, self.state_path, retry_failed=True)
-            self.assertEqual(mock.call_count, 12)
+            self.assertEqual(mock.call_count, 6)
             self.assertEqual(state[key]["attempts"], 1)
+
+    def test_pullpush_inclusive_ties_and_exclusion(self):
+        source = app.SOURCES["pullpush"]
+        responses = [
+            {"data": [post("a", 200), post("b", 100)]},
+            {"data": [post("c", 100)]},
+            {"data": [post("d", 90)]},
+            {"data": []},
+        ]
+        pages = []
+        with patch.object(app, "request_json", side_effect=responses) as mock:
+            app.crawl_source(source, "Example", None, None,
+                             lambda batch, cursor, newest, excluded: pages.append((batch, cursor, excluded)))
+        self.assertEqual([x[1:] for x in pages], [(100, ["b"]), (100, ["b", "c"]), (90, ["d"])])
+        queries = [parse_qs(urlparse(c.args[0]).query) for c in mock.call_args_list]
+        self.assertEqual(queries[1]["before"], ["100"])
+        self.assertEqual(queries[1]["exclude_ids"], ["b"])
+        self.assertEqual(queries[2]["exclude_ids"], ["b,c"])
+
+    def test_pullpush_resume_excludes_old_boundary(self):
+        with patch.object(app, "request_json", return_value={"data": []}) as mock:
+            app.crawl_source(app.SOURCES["pullpush"], "Example", 100, None, lambda *a: False, ["b", "c"])
+        q = parse_qs(urlparse(mock.call_args.args[0]).query)
+        self.assertEqual(q["before"], ["100"])
+        self.assertEqual(q["exclude_ids"], ["b,c"])
+
+    def test_pullpush_repeated_pages_not_marked_complete(self):
+        source = app.SOURCES["pullpush"]
+        with patch.object(app, "request_json", return_value={"data": [post("a", 100)]}):
+            with self.assertRaisesRegex(ValueError, "ignored boundary exclusions"):
+                app.crawl_source(source, "Example", None, None, lambda *a: False)
+
+    def test_pullpush_ignores_date_filter_not_marked_complete(self):
+        with patch.object(app, "request_json", return_value={"data": [post("a", 200)]}):
+            with self.assertRaisesRegex(ValueError, "ignored the requested date boundary"):
+                app.crawl_source(app.SOURCES["pullpush"], "Example", 100, None, lambda *a: False)
+
+    def test_legacy_404_budget_applied_without_network(self):
+        item = app.extract_media([post("a")])[0][0]
+        key = item["media_id"]
+        state = {key: {**item, "status": "failed_404", "attempts": 2}}
+        with patch.object(app, "download_url") as mock:
+            app.download_items([item], self.root, state, self.state_path)
+        mock.assert_not_called()
+        self.assertEqual(state[key]["status"], "permanently_unavailable")
 
     def test_new_urls_reopen_exhausted_item(self):
         item = app.extract_media([post("a")])[0][0]

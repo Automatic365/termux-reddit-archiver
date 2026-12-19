@@ -1,6 +1,6 @@
 # reddit-archive for Termux
 
-Version 1.12.0. Archive supported media from public Reddit posts using Live Reddit,
+Version 1.12.1. Archive supported media from public Reddit posts using Live Reddit,
 Arctic Shift, and PullPush. Every available source is queried independently;
 posts are merged by ID, preferring live metadata. No source guarantees complete
 history. Public listing limits, access restrictions, archive lag, deleted media,
@@ -30,13 +30,16 @@ For a username beginning in a single hyphen, use the normal command, e.g.
 
 For missing content, start with `reddit-archive Example --diagnose --refresh`,
 then use `reddit-archive Example --refresh --retry-failed` if needed. Full archive
-scans can be slow. Diagnostic counts reflect this run, not each source's
+scans can be slow. Version 1.12.1 resets the old PullPush cursor once to use
+inclusive date boundaries with boundary ID exclusions; cached posts and media
+are retained. If the API ignores the requested filters, coverage is reported
+as incomplete rather than guessed complete. Diagnostic counts reflect this run, not each source's
 entire historical catalogue. Exit code 4 means at least one metadata source
 failed; available results are still processed. An empty successful response
 does not prove a user has no posts.
 
 Confirmed HTTP 404/410 responses across all candidate URLs consume one retry
-attempt per run (five attempts total); a different URL or `--retry-failed`
+attempt per run (two attempts total); a different URL or `--retry-failed`
 reopens the item. Connection failures and unclassified errors remain retryable.
 Live Reddit may block anonymous JSON requests. The script does not bypass access
 restrictions. Media that is no longer available cannot be recovered by retrying.
