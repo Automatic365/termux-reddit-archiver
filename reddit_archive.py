@@ -20,7 +20,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Iterator
 
-VERSION = "1.12.1"
+VERSION = "1.12.2"
 USER_AGENT = f"termux-reddit-archive/{VERSION} (personal archival use)"
 ARCTIC_SEARCH = "https://arctic-shift.photon-reddit.com/api/posts/search"
 PULLPUSH_SEARCH = "https://api.pullpush.io/reddit/search/submission/"
@@ -216,7 +216,7 @@ def inspect_manifest_history(manifest_dir: Path) -> dict:
         print(f"Manifest Directory: {manifest_dir}")
         print(f"Cached Posts:       {len(saved_posts)}")
         print(f"Manifest History:   {len(state)} total items tracked")
-        print(f"  - Downloaded:     {downloaded}")
+        print(f"  - Archived records (historical): {downloaded}")
         print(f"  - Duplicates:     {duplicates}")
         print(f"  - Dead/404s:      {dead}")
         print(f"  - Transient fail: {failed}")
@@ -737,8 +737,52 @@ def video_files(media_folder: Path, stem: str) -> list[Path]:
     ]
 
 
+def manifest_file(media_folder: Path, record: dict) -> Path | None:
+    """Only accept a recorded basename in the configured output folder."""
+    name = record.get("file")
+    if not isinstance(name, str) or not name or Path(name).name != name or name in {".", ".."}:
+        return None
+    path = media_folder / name
+    if path.is_symlink():
+        return None
+    return path
+
+
+def local_media_present(path: Path | None) -> bool:
+    return bool(path is not None and path.is_file() and path.stat().st_size > 0)
+
+
+def local_summary(media_folder: Path, state: dict) -> dict:
+    """Counts physical files separately from historical successful manifest entries."""
+    verified = missing = 0
+    for record in state.values():
+        if record.get("status") not in ARCHIVED_STATUSES and not record.get("previous_archive"):
+            continue
+        if record.get("status") in DUPLICATE_STATUSES:
+            continue
+        if local_media_present(manifest_file(media_folder, record)):
+            verified += 1
+        else:
+            missing += 1
+    files = sum(1 for path in media_folder.iterdir()
+                if path.suffix.lower() in MEDIA_EXTENSIONS and not path.is_symlink()
+                and local_media_present(path)) if media_folder.is_dir() else 0
+    return {"verified": verified, "missing": missing, "files": files}
+
+
+def print_local_summary(media_folder: Path, state: dict) -> dict:
+    counts = local_summary(media_folder, state)
+    print(f"Verified archived records: {counts['verified']}")
+    print(f"Missing/empty archived records: {counts['missing']}")
+    print(f"Actual media files: {counts['files']}")
+    if counts["missing"]:
+        print("Historical archive records do not match local storage. Use --restore-missing to retry missing items.")
+    return counts
+
+
 def download_items(items: list[dict], media_folder: Path, state: dict, state_path: Path,
-                   count_failures: bool = True, retry_failed: bool = False) -> tuple[int, int]:
+                   count_failures: bool = True, retry_failed: bool = False,
+                   restore_missing: bool = False) -> tuple[int, int]:
     """Download each item once. `count_failures` is False when this run couldn't
     confirm it was online, so failures don't count towards giving up on an item."""
     yt_dlp = shutil.which("yt-dlp")
@@ -752,8 +796,20 @@ def download_items(items: list[dict], media_folder: Path, state: dict, state_pat
         previous = state.get(key) or state.get(item["url"]) or {}
         status = previous.get("status")
 
+        restoring = False
         if status in ARCHIVED_STATUSES:
-            print(f"[{number}/{len(items)}] Manifest: previously archived ({media_id or item['url']}) -> skipped")
+            recorded = manifest_file(media_folder, previous)
+            if local_media_present(recorded):
+                print(f"[{number}/{len(items)}] Manifest: verified on disk ({media_id or item['url']}) -> skipped")
+                continue
+            if not restore_missing:
+                print(f"[{number}/{len(items)}] Manifest: archived file missing/empty ({media_id or item['url']}); use --restore-missing")
+                continue
+            restoring = True
+            print(f"[{number}/{len(items)}] Restoring missing archived file ({media_id or item['url']})")
+
+        if previous.get("previous_archive") and status in FAILED_STATUSES and not restore_missing and not retry_failed:
+            print(f"[{number}/{len(items)}] Manifest: prior restoration failed; use --restore-missing")
             continue
 
         if status in DUPLICATE_STATUSES:
@@ -772,8 +828,13 @@ def download_items(items: list[dict], media_folder: Path, state: dict, state_pat
             continue
         attempts = 0 if retry_failed or changed_urls else int(previous.get("attempts") or 0)
 
-        destination = media_folder / choose_filename(item)
+        destination = (manifest_file(media_folder, previous) if restoring or previous.get("previous_archive") else None) or (media_folder / choose_filename(item))
         record = {**item, "file": destination.name, "status": "pending"}
+        if restoring:
+            record["previous_archive"] = {field: previous.get(field) for field in
+                                          ("file", "status", "sha256", "bytes", "downloaded_from")}
+        elif previous.get("previous_archive"):
+            record["previous_archive"] = previous["previous_archive"]
         # Migrate legacy URL-keyed state when updating it; prevent stale duplicate records.
         if key != item["url"] and key not in state and item["url"] in state:
             state.pop(item["url"])
@@ -923,7 +984,11 @@ def similar_hash_pairs(hashes: list[int]) -> Iterator[tuple[int, int]]:
 
 def remove_duplicate(state: dict, key: str, keeper_key: str, media_folder: Path, status: str) -> None:
     record = state[key]
-    (media_folder / record["file"]).unlink(missing_ok=True)
+    target = manifest_file(media_folder, record)
+    keeper = manifest_file(media_folder, state[keeper_key])
+    if target is None or keeper is None or target == keeper or not local_media_present(keeper):
+        raise ValueError("Refusing to delete duplicate without a distinct verified keeper")
+    target.unlink(missing_ok=True)
     record["status"] = status
     record["duplicate_of"] = state[keeper_key]["file"]
     print(f"Removed {status.removeprefix('deleted_').replace('_', ' ')}: {record['file']} (kept {record['duplicate_of']})")
@@ -934,8 +999,21 @@ def deduplicate(media_folder: Path, state: dict, state_path: Path) -> int:
     live = {
         key: record for key, record in state.items()
         if record.get("status") in ARCHIVED_STATUSES
-        and record.get("file") and (media_folder / record["file"]).is_file()
+        and local_media_present(manifest_file(media_folder, record))
     }
+    # Two manifest keys may name the same physical file. Never unlink it as
+    # its own duplicate; keep one canonical record and mark the others aliases.
+    by_file = {}
+    for key, record in list(live.items()):
+        filename = record["file"]
+        if filename in by_file:
+            record["status"] = "deleted_exact_duplicate"
+            record["duplicate_of"] = filename
+            record["duplicate_alias"] = True
+            del live[key]
+            print(f"Manifest alias merged without deleting file: {filename}")
+        else:
+            by_file[filename] = key
     for record in live.values():
         if not record.get("sha256"):
             record["sha256"] = file_sha256(media_folder / record["file"])
@@ -1110,6 +1188,8 @@ def main() -> int:
     parser.add_argument("--refresh", action="store_true", help="Re-scan archive history without deleting cache or media")
     parser.add_argument("--retry-failed", action="store_true", help="Reset retry limits for failed media")
     parser.add_argument("--diagnose", action="store_true", help="Check sources and media coverage without modifying files")
+    parser.add_argument("--check-local", action="store_true", help="Check manifest against local files only; no network or changes")
+    parser.add_argument("--restore-missing", action="store_true", help="Retry archived files missing from the output folder")
     argv = sys.argv[1:]
     # A single-hyphen username is not a supported option. For a username
     # starting with two hyphens use u/NAME or the explicit -- separator.
@@ -1130,7 +1210,7 @@ def main() -> int:
         parser.error("username is required")
     if args.max_posts is not None and args.max_posts < 1:
         parser.error("--max-posts must be 1 or more")
-    if not args.diagnose and not args.no_dedup and (not shutil.which("ffmpeg") or not shutil.which("ffprobe")):
+    if not args.diagnose and not args.check_local and not args.no_dedup and (not shutil.which("ffmpeg") or not shutil.which("ffprobe")):
         parser.error("ffmpeg and ffprobe are required for deduplication (or pass --no-dedup)")
 
     username = re.sub(r"^u/", "", args.username.strip(), flags=re.IGNORECASE)
@@ -1139,7 +1219,7 @@ def main() -> int:
 
     user_manifest_dir = args.manifest_dir.expanduser() / username
     media_folder = args.media_root.expanduser() / username
-    if not args.diagnose:
+    if not args.diagnose and not args.check_local:
         user_manifest_dir.mkdir(parents=True, exist_ok=True)
         media_folder.mkdir(parents=True, exist_ok=True)
 
@@ -1150,6 +1230,11 @@ def main() -> int:
 
     print(f"Media Output:     {media_folder}")
     print(f"Manifest Records: {user_manifest_dir}\n")
+    print_local_summary(media_folder, state)
+    if args.check_local:
+        print("Local check only: no network, manifests or media changed.")
+        return 0
+
 
     if args.max_posts:
         print(f"Fetching the {args.max_posts} newest posts with media...")
@@ -1178,7 +1263,7 @@ def main() -> int:
     if not shutil.which("yt-dlp") and any(item["type"] == "video" for item in items):
         print("yt-dlp not found: videos will be skipped and retried next run (pip install yt-dlp)", file=sys.stderr)
 
-    new_downloads, failures = download_items(items, media_folder, state, state_path, retry_failed=args.retry_failed)
+    new_downloads, failures = download_items(items, media_folder, state, state_path, retry_failed=args.retry_failed, restore_missing=args.restore_missing)
     write_json(state_path, state)
 
     if new_downloads > 0:
@@ -1195,9 +1280,8 @@ def main() -> int:
 
     refresh_gallery(media_folder)
 
-    remaining = [p.name for p in media_folder.iterdir() if p.is_file() and p.suffix.lower() in MEDIA_EXTENSIONS]
     print("\nRun Complete")
-    print(f"Clean Media Files:  {len(remaining)}")
+    print_local_summary(media_folder, state)
     print(f"New Downloads:      {new_downloads}")
     print(f"Failed:             {failures}")
     print(f"Duplicates Removed: {duplicates_removed}")

@@ -227,6 +227,72 @@ class ArchiveTests(unittest.TestCase):
             mock.assert_not_called()
             self.assertEqual(state[key]["status"], status)
 
+    def test_local_summary_missing_empty_and_verified(self):
+        (self.root / "ok.jpg").write_bytes(b"media")
+        (self.root / "empty.jpg").touch()
+        state = {"a": {"status": "downloaded", "file": "ok.jpg"},
+                 "b": {"status": "existing", "file": "missing.jpg"},
+                 "c": {"status": "downloaded", "file": "empty.jpg"},
+                 "d": {"status": "deleted_exact_duplicate", "file": "old.jpg"}}
+        self.assertEqual(app.local_summary(self.root, state),
+                         {"verified": 1, "missing": 2, "files": 1})
+
+    def test_check_local_is_offline_and_read_only(self):
+        with patch.object(app.sys, "argv", ["reddit-archive", "Example", "--check-local",
+                                            "--manifest-dir", str(self.root / "manifest"),
+                                            "--media-root", str(self.root / "media")]), patch.object(app, "fetch_all_posts") as fetch:
+            self.assertEqual(app.main(), 0)
+        fetch.assert_not_called()
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_missing_archive_only_restored_with_flag(self):
+        item = app.extract_media([post("a")])[0][0]
+        key = item["media_id"]
+        state = {key: {**item, "status": "downloaded", "file": "original.jpg", "sha256": "old"}}
+        def restore(url, path):
+            path.write_bytes(b"media")
+        with patch.object(app, "download_url", side_effect=restore) as mock:
+            self.assertEqual(app.download_items([item], self.root, state, self.state_path), (0, 0))
+            mock.assert_not_called()
+            self.assertEqual(app.download_items([item], self.root, state, self.state_path, restore_missing=True), (1, 0))
+            self.assertEqual(mock.call_count, 1)
+            self.assertEqual(app.download_items([item], self.root, state, self.state_path, restore_missing=True), (0, 0))
+            self.assertEqual(mock.call_count, 1)
+        self.assertTrue((self.root / "original.jpg").exists())
+        self.assertEqual(state[key]["previous_archive"]["sha256"], "old")
+
+    def test_missing_restore_failure_preserves_history(self):
+        item = app.extract_media([post("a")])[0][0]
+        key = item["media_id"]
+        state = {key: {**item, "status": "downloaded", "file": "original.jpg"}}
+        with patch.object(app, "download_url", side_effect=TimeoutError()) as mock:
+            self.assertEqual(app.download_items([item], self.root, state, self.state_path, restore_missing=True), (0, 1))
+            before = mock.call_count
+            app.download_items([item], self.root, state, self.state_path)
+            self.assertEqual(mock.call_count, before)
+        self.assertEqual(state[key]["previous_archive"]["status"], "downloaded")
+        self.assertEqual(app.local_summary(self.root, state)["missing"], 1)
+
+    def test_dedup_shared_filename_does_not_delete_file(self):
+        path = self.root / "same.jpg"
+        path.write_bytes(b"media")
+        state = {"old": {"status": "downloaded", "file": path.name},
+                 "alias": {"status": "existing", "file": path.name}}
+        with patch.object(app, "image_fingerprint", return_value=None):
+            self.assertEqual(app.deduplicate(self.root, state, self.state_path), 0)
+        self.assertTrue(path.exists())
+        self.assertTrue(state["alias"]["duplicate_alias"])
+
+    def test_duplicate_removes_only_distinct_files(self):
+        for name in ["a.jpg", "b.jpg"]:
+            (self.root / name).write_bytes(b"same bytes")
+        state = {"a": {"status": "downloaded", "file": "a.jpg", "created_utc": 1},
+                 "b": {"status": "downloaded", "file": "b.jpg", "created_utc": 2}}
+        with patch.object(app, "image_fingerprint", return_value=None):
+            self.assertEqual(app.deduplicate(self.root, state, self.state_path), 1)
+        self.assertTrue((self.root / "a.jpg").exists())
+        self.assertFalse((self.root / "b.jpg").exists())
+
     def test_hyphen_username_and_diagnose_main(self):
         with patch.object(app.sys, "argv", ["reddit-archive", "-prettyGF-", "--diagnose", "--manifest-dir", str(self.root / "manifests"), "--media-root", str(self.root / "media")]), patch.object(app, "fetch_all_posts", return_value=([], None)) as mock:
             self.assertEqual(app.main(), 0)

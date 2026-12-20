@@ -1,6 +1,6 @@
 # reddit-archive for Termux
 
-Version 1.12.1. Archive supported media from public Reddit posts using Live Reddit,
+Version 1.12.2. Archive supported media from public Reddit posts using Live Reddit,
 Arctic Shift, and PullPush. Every available source is queried independently;
 posts are merged by ID, preferring live metadata. No source guarantees complete
 history. Public listing limits, access restrictions, archive lag, deleted media,
@@ -24,9 +24,19 @@ For a username beginning in a single hyphen, use the normal command, e.g.
 | --- | --- |
 | `--refresh` | Scan the archive sources from scratch; preserve cached posts, manifests, and files. |
 | `--retry-failed` | Reopen exhausted media attempts; preserve successful and duplicate records. |
+| `--check-local` | Read-only local manifest/file inspection; no network. |
+| `--restore-missing` | Retry missing/empty files for archived records that match current media candidates. |
 | `--diagnose` | Reconcile source responses in memory and report coverage without writing files or downloading media. |
 | `--max-posts N` | Select the newest N media-bearing posts from the reconciled cache and limited scans; does not advance archive checkpoints. |
 | `--no-dedup` | Skip existing exact/visual duplicate removal. |
+
+For missing local files, start with `reddit-archive Example --check-local`.
+Normal runs report missing archived records separately and do not download them
+unless `--restore-missing` is explicitly supplied. Verification checks the recorded
+filename and nonzero size, not content hashes; it does not search other folders.
+Failed restoration keeps prior archive details. Files no longer available at the
+source cannot be restored. Manifest aliases referring to one physical file are
+coalesced without deleting the file.
 
 For missing content, start with `reddit-archive Example --diagnose --refresh`,
 then use `reddit-archive Example --refresh --retry-failed` if needed. Full archive
